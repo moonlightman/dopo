@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import threading
 import time
 import traceback
@@ -20,7 +21,7 @@ from wisland.core.config import cfg, expand
 # 音量
 # ======================================================================
 class AudioService(QtCore.QObject):
-    """默认播放设备的主音量。所有 COM 调用只在主线程。"""
+    """默认播放设备的总音量与各应用音量。所有 COM 调用只在主线程。"""
 
     volume_changed = QtCore.Signal(float, bool)   # (0..1, muted)
 
@@ -35,6 +36,8 @@ class AudioService(QtCore.QObject):
         self._meter = None    # IAudioMeterInformation
         self._last = None     # (volume, muted)
         self._last_dev_check = 0.0
+        self._mixer_device_id = None
+        self._app_controls = {}
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(self.POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -114,6 +117,7 @@ class AudioService(QtCore.QObject):
 
     def stop(self):
         self._timer.stop()
+        self.close_mixer()
 
     def _poll(self):
         try:
@@ -167,6 +171,112 @@ class AudioService(QtCore.QObject):
             self._vol = None
             return 0.0
 
+    # ---------------- 应用音量 ----------------
+    def _mixer_device(self):
+        if self._enum is None:
+            self._acquire()
+        return self._enum.GetDefaultAudioEndpoint(0, 1)
+
+    @staticmethod
+    def _sessions(device):
+        import comtypes
+        from pycaw.pycaw import AudioSession, IAudioSessionControl2, IAudioSessionManager2
+
+        manager = device.Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+        sessions = manager.QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+        for index in range(sessions.GetCount()):
+            try:
+                session = sessions.GetSession(index)
+                if not session:
+                    continue
+                control = session.QueryInterface(IAudioSessionControl2)
+            except (OSError, AttributeError, comtypes.COMError):
+                continue  # 应用可能在枚举途中退出
+            yield AudioSession(control)
+
+    @staticmethod
+    def _app_identity(session):
+        import psutil
+
+        pid = session.ProcessId
+        if not pid:
+            return "system-sounds", "系统声音"
+        try:
+            process = session.Process
+            if process is None:
+                return None  # Windows 可能暂时保留已退出进程的会话
+            path = process.exe()
+            if path:
+                return os.path.normcase(path), os.path.splitext(os.path.basename(path))[0]
+        except psutil.NoSuchProcess:
+            return None
+        except (psutil.Error, OSError):
+            pass
+        name = session.DisplayName
+        return f"pid:{pid}", name if name and not name.startswith("@") else f"应用 (PID {pid})"
+
+    def app_volumes(self):
+        """按可执行文件合并音频会话。返回每组的名称、最大音量和是否全部静音。"""
+        import comtypes
+
+        groups, controls = {}, {}
+        try:
+            device = self._mixer_device()
+            device_id = device.GetId()
+            for session in self._sessions(device):
+                try:
+                    if session.State == 2:  # AudioSessionStateExpired
+                        continue
+                    identity = self._app_identity(session)
+                    if identity is None:
+                        continue
+                    key, name = identity
+                    volume = session.SimpleAudioVolume
+                    level, muted = volume.GetMasterVolume(), bool(volume.GetMute())
+                except (OSError, comtypes.COMError):
+                    continue
+                controls.setdefault(key, []).append(volume)
+                if key in groups:
+                    _, previous, all_muted = groups[key]
+                    level, muted = max(level, previous), muted and all_muted
+                groups[key] = (name, level, muted)
+        except (AttributeError, OSError, comtypes.COMError):
+            self.close_mixer()
+            return None
+        self._mixer_device_id, self._app_controls = device_id, controls
+        return groups
+
+    def set_app_volume(self, key, value=None, *, muted=None):
+        """只写当前输出设备上属于该应用的 ISimpleAudioVolume。"""
+        import comtypes
+
+        controls = self._app_controls.get(key)
+        if not controls:
+            return
+        try:
+            if self._mixer_device().GetId() != self._mixer_device_id:
+                self.close_mixer()
+                return
+        except (AttributeError, OSError, comtypes.COMError):
+            self.close_mixer()
+            return
+        if value is not None:
+            value = max(0.0, min(1.0, float(value)))
+            if value > 0 and muted is None:
+                muted = False
+        for volume in controls:
+            try:
+                if value is not None:
+                    volume.SetMasterVolume(value, None)
+                if muted is not None and bool(volume.GetMute()) != muted:
+                    volume.SetMute(muted, None)
+            except (OSError, comtypes.COMError):
+                continue
+
+    def close_mixer(self):
+        self._app_controls.clear()
+        self._mixer_device_id = None
+
 
 # ======================================================================
 # 亮度
@@ -184,6 +294,22 @@ class _MI(ctypes.Structure):
                 ("dwFlags", W.DWORD), ("szDevice", W.WCHAR * 32)]
 
 
+class _DisplayDevice(ctypes.Structure):
+    _fields_ = [("cb", W.DWORD), ("DeviceName", W.WCHAR * 32), ("DeviceString", W.WCHAR * 128),
+                ("StateFlags", W.DWORD), ("DeviceID", W.WCHAR * 128), ("DeviceKey", W.WCHAR * 128)]
+
+
+def _monitor_id(device, index):
+    child = _DisplayDevice()
+    child.cb = ctypes.sizeof(child)
+    if _user32.EnumDisplayDevicesW(device, index, ctypes.byref(child), 1):
+        # EDD_GET_DEVICE_INTERFACE_NAME: \\?\DISPLAY#model#instance#{interface-guid}
+        parts = child.DeviceID.removeprefix("\\\\?\\").split("#")
+        if len(parts) >= 3:
+            return "\\".join(parts[:3]).casefold()
+    return f"{device}#{index}"
+
+
 _MONENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HMONITOR, W.HDC, ctypes.POINTER(W.RECT), W.LPARAM)
 _dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes = [W.HMONITOR, ctypes.POINTER(W.DWORD)]
 _dxva2.GetPhysicalMonitorsFromHMONITOR.argtypes = [W.HMONITOR, W.DWORD, ctypes.POINTER(_PHYS)]
@@ -195,6 +321,7 @@ _dxva2.GetVCPFeatureAndVCPFeatureReply.argtypes = [W.HANDLE, W.BYTE, ctypes.POIN
                                                    ctypes.POINTER(W.DWORD), ctypes.POINTER(W.DWORD)]
 _dxva2.SetVCPFeature.argtypes = [W.HANDLE, W.BYTE, W.DWORD]
 _user32.GetMonitorInfoW.argtypes = [W.HMONITOR, ctypes.POINTER(_MI)]
+_user32.EnumDisplayDevicesW.argtypes = [W.LPCWSTR, W.DWORD, ctypes.POINTER(_DisplayDevice), W.DWORD]
 
 
 def _enum_physical():
@@ -221,7 +348,8 @@ def _enum_physical():
             continue
         arrays.append((n.value, arr))
         for i, p in enumerate(arr):
-            out.append((mi.szDevice, i, p.h, p.desc))
+            # DXVA2 可以返回值为 0 的有效物理句柄；None 专指没有枚举到句柄。
+            out.append((mi.szDevice, i, int(p.h or 0), p.desc))
     return out, arrays
 
 
@@ -234,7 +362,7 @@ def _destroy(arrays):
 
 
 def _ddc_get(h) -> int | None:
-    if not h:
+    if h is None:
         return None
     mn, cur, mx = W.DWORD(), W.DWORD(), W.DWORD()
     if _dxva2.GetMonitorBrightness(h, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)) and mx.value > mn.value:
@@ -247,14 +375,18 @@ def _ddc_get(h) -> int | None:
 
 
 def _ddc_set(h, value: int) -> bool:
-    if not h:
+    if h is None:
         return False
     mn, cur, mx = W.DWORD(), W.DWORD(), W.DWORD()
     if _dxva2.GetMonitorBrightness(h, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)) and mx.value > mn.value:
         raw = mn.value + round(value * (mx.value - mn.value) / 100)
         if _dxva2.SetMonitorBrightness(h, raw):
             return True
-    return bool(_dxva2.SetVCPFeature(h, 0x10, int(value)))
+    code = W.DWORD()
+    if _dxva2.GetVCPFeatureAndVCPFeatureReply(h, 0x10, ctypes.byref(code), ctypes.byref(cur),
+                                             ctypes.byref(mx)) and mx.value:
+        return bool(_dxva2.SetVCPFeature(h, 0x10, round(value * mx.value / 100)))
+    return False
 
 
 class _Wmi:
@@ -294,7 +426,7 @@ class _Wmi:
     def set(self, value: int, instance: str | None = None) -> bool:
         svc = self._conn()
         if svc is None:
-            return self._set_ps(value)
+            return self._set_ps(value, instance)
         try:
             ok = False
             for m in svc.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods"):
@@ -316,7 +448,7 @@ class _Wmi:
     def _read_ps():
         try:
             r = run_hidden(["powershell", "-NoProfile", "-Command",
-                            "Get-CimInstance -Namespace root/wmi WmiMonitorBrightness | "
+                            "Get-CimInstance -Namespace root/wmi WmiMonitorBrightness | Where-Object Active | "
                             "ForEach-Object { \"$($_.InstanceName)|$($_.CurrentBrightness)\" }"], timeout=8)
             out = []
             for line in r.stdout.decode("utf-8", "replace").splitlines():
@@ -328,21 +460,26 @@ class _Wmi:
             return []
 
     @staticmethod
-    def _set_ps(value):
+    def _set_ps(value, instance):
         try:
-            r = run_hidden(["powershell", "-NoProfile", "-Command",
-                            "Get-CimInstance -Namespace root/wmi WmiMonitorBrightnessMethods | "
-                            f"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=0;Brightness={int(value)}}}"],
-                           timeout=8)
+            cmd = ("$ErrorActionPreference='Stop'\n"
+                   "$targets = Get-CimInstance -Namespace root/wmi WmiMonitorBrightnessMethods | "
+                   "Where-Object { $_.Active -and (!$env:WISLAND_WMI_INSTANCE -or "
+                   "$_.InstanceName -eq $env:WISLAND_WMI_INSTANCE) }\n"
+                   "if (!$targets) { exit 1 }\n"
+                   f"$targets | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=0;Brightness={int(value)}}}")
+            r = run_hidden(["powershell", "-NoProfile", "-Command", cmd], timeout=8,
+                           env={**os.environ, "WISLAND_WMI_INSTANCE": instance or ""})
             return r.returncode == 0
         except Exception:  # noqa: BLE001
             return False
 
 
-def _init_worker():
+def _init_worker(com):
+    if com is None:
+        return
     try:
-        import comtypes
-        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        com.CoInitializeEx(com.COINIT_MULTITHREADED)
     except Exception:  # noqa: BLE001
         pass
 
@@ -362,8 +499,13 @@ class BrightnessService(QtCore.QObject):
         super().__init__(parent)
         ui(lambda: None)   # 确保 bg 的 _Invoker 在主线程创建（它是惰性创建的）
         self.monitors: list[dict] = []
+        # comtypes 的首次导入和退出清理必须在同一线程；后台线程只初始化自己的 COM。
+        try:
+            import comtypes
+        except ImportError:
+            comtypes = None
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wisland-bright",
-                                        initializer=_init_worker)
+                                        initializer=_init_worker, initargs=(comtypes,))
         self._wmi = _Wmi()
         self._pending: dict = {}      # id 或 None(全部) -> value
         self._busy = False
@@ -374,12 +516,28 @@ class BrightnessService(QtCore.QObject):
         self._twinkle_state = (0.0, False)
         self._twinkle_launched = False
         self._lock = threading.Lock()
+        self._topology_timer = QtCore.QTimer(self, singleShot=True, interval=450, timeout=self.refresh)
+        self._screen_app = None
 
     def start(self):
+        app = QtGui.QGuiApplication.instance()
+        if isinstance(app, QtGui.QGuiApplication) and self._screen_app is None:
+            self._screen_app = app
+            app.screenAdded.connect(self._screen_changed)
+            app.screenRemoved.connect(self._screen_changed)
         self.refresh()
 
+    @QtCore.Slot(QtGui.QScreen)
+    def _screen_changed(self, _screen):
+        self._topology_timer.start()
+
     def stop(self):
+        if self._screen_app is not None:
+            self._screen_app.screenAdded.disconnect(self._screen_changed)
+            self._screen_app.screenRemoved.disconnect(self._screen_changed)
+            self._screen_app = None
         self._debounce.stop()
+        self._topology_timer.stop()
         self._exec.shutdown(wait=False, cancel_futures=True)
 
     def _submit(self, fn, on_done=None):
@@ -388,7 +546,7 @@ class BrightnessService(QtCore.QObject):
                 res = fn()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
-                return
+                res = None
             if on_done:
                 ui(lambda: on_done(res))
         try:
@@ -406,23 +564,28 @@ class BrightnessService(QtCore.QObject):
             mons = []
             for dev, idx, h, desc in phys:
                 b = _ddc_get(h)
-                mons.append({"id": f"{dev}#{idx}", "device": dev, "desc": desc,
+                mons.append({"id": _monitor_id(dev, idx), "device": dev, "desc": desc,
                              "brightness": b, "method": "ddc" if b is not None else None,
                              "wmi": None})
         finally:
             _destroy(arrays)
-        wmi = self._wmi.read()
-        if wmi:
-            # 内屏 DDC 不可用：把 WMI 实例依次分给 DDC 失败的显示器
-            free = [m for m in mons if m["method"] is None]
-            for (inst, val), m in zip(wmi, free):
-                m.update(brightness=val, method="wmi", wmi=inst)
-            if not free and not mons:
-                mons.append({"id": "wmi#0", "device": "", "desc": "内置显示器",
-                             "brightness": wmi[0][1], "method": "wmi", "wmi": wmi[0][0]})
+        if mons and all(m["method"] for m in mons):
+            return mons
+        wmi = {re.sub(r"_\d+$", "", inst.casefold()): (inst, val) for inst, val in self._wmi.read()}
+        if not mons:
+            return [{"id": key, "device": "", "desc": "内置显示器", "brightness": val,
+                     "method": "wmi", "wmi": inst} for key, (inst, val) in wmi.items()]
+        for m in mons:
+            match = wmi.get(m["id"])
+            if not match and len(mons) == len(wmi) == 1:
+                match = next(iter(wmi.values()))
+            if match and m["method"] is None:
+                m.update(brightness=match[1], method="wmi", wmi=match[0])
         return mons
 
     def _on_read(self, mons: list[dict]):
+        if mons is None or self._busy or self._pending:
+            return  # 正在拖动时保留新值，写入结束后读回硬件状态。
         names = {}
         try:
             for s in QtGui.QGuiApplication.screens():
@@ -430,18 +593,25 @@ class BrightnessService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             pass
         generic = ("generic pnp monitor", "通用即插即用监视器", "generic monitor", "")
-        for i, m in enumerate(mons):
+        native_numbers = [re.search(r"DISPLAY(\d+)$", m["device"], re.I) for m in mons]
+        numbers = [int(match[1]) if match else 0 for match in native_numbers]
+        spare = (n for n in range(1, 2 * len(mons) + 1) if n not in numbers)
+        used = set()
+        for m, num in zip(mons, numbers):
+            if not num or num in used:
+                num = next(spare)
+            used.add(num)
             desc = (m.get("desc") or "").strip()
-            nm = desc if desc.lower() not in generic else (names.get(m["device"]) or f"显示器 {i + 1}")
+            nm = desc if desc.lower() not in generic else (names.get(m["device"]) or f"显示器 {num}")
             m["name"] = nm
-            m["num"] = i + 1
-        self.monitors = mons
+            m["num"] = num
+        self.monitors = sorted(mons, key=lambda m: m["num"])
         self._emit()
         if not any(m["method"] for m in mons):
             self._maybe_launch_twinkle()
 
     def _emit(self):
-        self.changed.emit([{"id": m["id"], "name": m["name"], "brightness": m["brightness"]}
+        self.changed.emit([{"id": m["id"], "name": m["name"], "num": m["num"], "brightness": m["brightness"]}
                            for m in self.monitors])
 
     # ---------------- 设置（防抖） ----------------
@@ -450,10 +620,12 @@ class BrightnessService(QtCore.QObject):
         dirty = False
         if monitor_id is None:
             self._pending = {None: value}
-        else:
+        elif any(m["id"] == monitor_id and m["method"] for m in self.monitors):
             self._pending[monitor_id] = value
+        else:
+            return
         for m in self.monitors:
-            if (monitor_id is None or m["id"] == monitor_id) and m["brightness"] != value:
+            if m["method"] and (monitor_id is None or m["id"] == monitor_id) and m["brightness"] != value:
                 m["brightness"] = value
                 dirty = True
         if dirty:
@@ -476,6 +648,8 @@ class BrightnessService(QtCore.QObject):
         self._busy = False
         if self._pending:
             self._debounce.start()
+        else:
+            self.refresh()
 
     def _twinkle_running(self) -> bool:
         t, val = self._twinkle_state
@@ -503,8 +677,7 @@ class BrightnessService(QtCore.QObject):
         if not exe:
             return False
         try:
-            run_hidden([exe, *args], timeout=5, cwd=os.path.dirname(exe))
-            return True
+            return run_hidden([exe, *args], timeout=5, cwd=os.path.dirname(exe)).returncode == 0
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             return False
@@ -523,9 +696,9 @@ class BrightnessService(QtCore.QObject):
         self._submit(go)
 
     def _apply(self, jobs: dict, mons: list[dict]):
-        use_twinkle = self._twinkle_running() and bool(self._twinkle_exe())
         if None in jobs:
             v = jobs.pop(None)
+            use_twinkle = self._twinkle_exe() and self._twinkle_running()
             if not (use_twinkle and self._twinkle(["--All", f"--Set={v}"])):
                 self._apply_direct([(m, v) for m in mons])
         todo = []
@@ -533,8 +706,7 @@ class BrightnessService(QtCore.QObject):
             m = next((x for x in mons if x["id"] == mid), None)
             if m is None:
                 continue
-            if use_twinkle and self._twinkle([f"--MonitorNum={m.get('num', 1)}", f"--Set={v}"]):
-                continue
+            # 单屏操作按硬件实例定位。第三方工具的枚举顺序可能与 Windows 不同。
             todo.append((m, v))
         if todo:
             self._apply_direct(todo)
@@ -548,10 +720,10 @@ class BrightnessService(QtCore.QObject):
         if need_ddc:
             phys, arrays = _enum_physical()
             try:
-                by_id = {f"{dev}#{idx}": h for dev, idx, h, _ in phys}
+                by_id = {_monitor_id(dev, idx): h for dev, idx, h, _ in phys}
                 for m, v in need_ddc:
                     h = by_id.get(m["id"])
-                    if h:
+                    if h is not None:
                         _ddc_set(h, v)
             finally:
                 _destroy(arrays)

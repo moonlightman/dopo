@@ -107,13 +107,99 @@ def styled_menu(parent=None) -> QtWidgets.QMenu:
     return m
 
 
+class AppVolumeMixer(ScrollArea):
+    height_changed = QtCore.Signal()
+
+    def __init__(self, audio):
+        super().__init__()
+        self.audio = audio
+        self.rows = {}
+        self.listing = vbox(spacing=4, margins=(6, 3, 6, 3))
+        self.listing.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.inner.setLayout(self.listing)
+        self.status = Label("暂无应用音频会话", 12, level=2)
+        self.listing.addWidget(self.status)
+        self.setFixedHeight(36)
+        self.timer = QtCore.QTimer(self, interval=1000, timeout=self.refresh)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        self.audio.close_mixer()
+        super().hideEvent(event)
+
+    def refresh(self):
+        groups = self.audio.app_volumes()
+        self.status.setText("播放设备暂不可用" if groups is None else "暂无应用音频会话")
+        groups = groups or {}
+        self.status.setVisible(not groups)
+        for key in self.rows.keys() - groups.keys():
+            row, _, _ = self.rows.pop(key)
+            self.listing.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        for index, (key, (name, level, muted)) in enumerate(
+                sorted(groups.items(), key=lambda item: (item[1][0].casefold(), item[0]))):
+            if key not in self.rows:
+                row = QtWidgets.QWidget()
+                label = Label(name, 12, W.Medium)
+                label.setFixedWidth(88)
+                slider = Slider(G.VOLUME, height=28)
+                slider.moved.connect(lambda value, k=key: self.audio.set_app_volume(k, value))
+                slider.icon_clicked.connect(lambda k=key, s=slider: self._mute(k, s))
+                row.setLayout(hbox(label, (slider, 1), spacing=5))
+                self.rows[key] = row, label, slider
+            row, label, slider = self.rows[key]
+            if self.listing.indexOf(row) != index:
+                self.listing.insertWidget(index, row)
+            label.setText(name)
+            label.setToolTip(name)
+            slider.setAccessibleName(f"{name} 音量")
+            slider.glyph = G.MUTE if muted else G.VOLUME
+            slider.label = "静音" if muted else ""
+            if not slider.dragging:
+                slider.set_value(level, animate=False)
+        # 最多展开四行，更多应用在列表内滚动。
+        count = max(1, len(groups))
+        self.inner.setMinimumHeight(6 + count * 28 + (count - 1) * 4)
+        height = 6 + min(count, 4) * 32 - 4
+        if height != self.height():
+            self.setFixedHeight(height)
+            self.height_changed.emit()
+
+    def _mute(self, key, slider):
+        self.audio.set_app_volume(key, muted=slider.glyph != G.MUTE)
+        self.refresh()
+
+
 class ControlsPage(Page):
     key, glyph, title, height = "ctl", G.SLIDERS, "控制", 180
 
     def __init__(self, ctx):
         super().__init__(ctx)
         self.vol = Slider(G.VOLUME)
+        self.mixer_button = IconButton("\uE70D", 32, 13, "展开应用音量", filled=True)
+        self.mixer_button.setAccessibleName("展开应用音量")
+        self.mixer = AppVolumeMixer(ctx.audio)
+        self.mixer.hide()
+        self.mixer_button.clicked.connect(self._toggle_mixer)
+        self.mixer.height_changed.connect(self._update_height)
         self.bri = Slider(G.SUN)
+        self.screen_button = IconButton("\uE70D", 32, 13, "展开分屏亮度", filled=True)
+        self.screen_button.setAccessibleName("展开分屏亮度")
+        self.screen_button.hide()
+        self.screen_panel = ScrollArea()
+        self.screen_panel.hide()
+        self.screen_layout = vbox(spacing=4, margins=(6, 3, 6, 3))
+        self.screen_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.screen_panel.inner.setLayout(self.screen_layout)
+        self.screen_rows = {}
+        self.screen_button.clicked.connect(lambda: self._set_disclosure(
+            self.screen_button, self.screen_panel, "分屏亮度", self.screen_panel.isHidden()))
         self.vol.moved.connect(self._set_vol)
         self.vol.icon_clicked.connect(lambda: ctx.audio.toggle_mute())
         self.bri.moved.connect(lambda v: ctx.brightness.set(None, round(v * 100)))
@@ -168,7 +254,9 @@ class ControlsPage(Page):
             hbox(self.sys_vram, None, self.sys_gpu, spacing=8),
             self.sys_fans,
             spacing=5, margins=(14, 10, 14, 10)))
-        left = vbox(self.vol, self.bri, self.card, self.sys_card, None, spacing=8)
+        volume_row = hbox((self.vol, 1), self.mixer_button, spacing=4)
+        brightness_row = hbox((self.bri, 1), self.screen_button, spacing=4)
+        left = vbox(volume_row, self.mixer, brightness_row, self.screen_panel, self.card, self.sys_card, None, spacing=8)
         for w in (self.card, self.proxy, self.tun):
             w.hide()
         gw = QtWidgets.QWidget()
@@ -191,8 +279,7 @@ class ControlsPage(Page):
             tile.adjust.connect(lambda d, i=i: self._mi_wheel(i, d))
             self._grid.addWidget(tile, 3 + i // 2, i % 2)
             self.mi_tiles.append(tile)
-        rows = (len(self.mi_tiles) + 1) // 2
-        self.set_height(286 + (60 * rows if rows else 0))
+        self._update_height()
         if self.ctx.mihome.state:
             self.set_mihome({"devices": self.ctx.mihome.state})
 
@@ -271,6 +358,23 @@ class ControlsPage(Page):
         if v > 0.001 and a.muted():
             a.set_muted(False)          # 调大音量时顺便取消静音（否则看起来"没反应"）
 
+    def _toggle_mixer(self):
+        self._set_disclosure(self.mixer_button, self.mixer, "应用音量", self.mixer.isHidden())
+
+    def _set_disclosure(self, button, panel, title, opening):
+        panel.setVisible(opening)
+        button.set_glyph("\uE70E" if opening else "\uE70D")
+        label = ("收起" if opening else "展开") + title
+        button.setToolTip(label)
+        button.setAccessibleName(label)
+        self._update_height()
+
+    def _update_height(self):
+        tiles_height = 60 * ((len(self.mi_tiles) + 1) // 2)
+        mixer_height = 0 if self.mixer.isHidden() else self.mixer.height() + 8
+        screens_height = 0 if self.screen_panel.isHidden() else self.screen_panel.height() + 8
+        self.set_height(286 + max(tiles_height, mixer_height + screens_height))
+
     # --- 数据 ---
     def set_volume(self, v: float, muted: bool):
         self.vol.glyph = G.MUTE if muted else (G.VOLUME_LOW if v < 0.34 else G.VOLUME)
@@ -278,14 +382,45 @@ class ControlsPage(Page):
         self.vol.set_value(v)
 
     def set_brightness(self, mons: list):
-        if not mons:
-            self.bri.label = "不支持"
-            self.bri.update()
-            return
         vals = [m.get("brightness") for m in mons if m.get("brightness") is not None]
-        if vals:
-            self.bri.label = ""
-            self.bri.set_value(sum(vals) / len(vals) / 100)
+        self.bri.label = "" if vals else "不支持"
+        self.bri.set_value(sum(vals) / len(vals) / 100 if vals else 0)
+        multiple = len(mons) > 1
+        self.screen_button.setVisible(multiple)
+        if not multiple and not self.screen_panel.isHidden():
+            self._set_disclosure(self.screen_button, self.screen_panel, "分屏亮度", False)
+        screens = mons if multiple else []
+        keys = {m["id"] for m in screens}
+        for key in self.screen_rows.keys() - keys:
+            row, _, _ = self.screen_rows.pop(key)
+            self.screen_layout.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        for index, m in enumerate(screens):
+            key = m["id"]
+            name = f"显示器 {m.get('num', index + 1)}"
+            if key not in self.screen_rows:
+                row = QtWidgets.QWidget()
+                label = Label(name, 12, W.Medium)
+                label.setFixedWidth(88)
+                slider = Slider(G.SUN, height=28)
+                slider.moved.connect(lambda v, mid=key: self.ctx.brightness.set(mid, round(v * 100)))
+                row.setLayout(hbox(label, (slider, 1), spacing=5))
+                self.screen_rows[key] = row, label, slider
+            row, label, slider = self.screen_rows[key]
+            if self.screen_layout.indexOf(row) != index:
+                self.screen_layout.insertWidget(index, row)
+            label.setText(name)
+            label.setToolTip(m.get("name") or name)
+            slider.setAccessibleName(f"{name} 亮度")
+            level = m.get("brightness")
+            slider.setEnabled(level is not None)
+            slider.label = "" if level is not None else "不支持"
+            slider.set_value((level or 0) / 100, animate=False)
+        if screens:
+            self.screen_panel.inner.setMinimumHeight(2 + len(screens) * 32)
+            self.screen_panel.setFixedHeight(2 + min(3, len(screens)) * 32)
+            self._update_height()
 
     def set_radio(self, d: dict):
         self._radio = d

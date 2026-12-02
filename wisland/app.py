@@ -206,13 +206,11 @@ def main():
 
     def update_lyrics(m):
         k = ctx.lyrics.key(m) if m.get("title") else None
-        if k != media_st["lyr"]:
-            media_st["lyr"] = k
-            compact.set_lyrics(None)
-        if k:
-            lyr = ctx.lyrics.get(m)
-            if lyr is not None and compact.lyrics is not lyr:
-                compact.set_lyrics(lyr)
+        media_st["lyr"] = k
+        lyr = ctx.lyrics.get(m) if k else None
+        if compact.lyrics is not lyr:
+            compact.set_lyrics(lyr)
+        P["home"].set_music_effects(bool(k and m.get("playing")), lyr)
 
     def on_lyrics_ready(k):
         if k == media_st["lyr"]:
@@ -416,7 +414,7 @@ def main():
         apply_pages()
         theme.set_mode(cfg.get("island.theme", "auto"))
         island.register_hotkeys()
-        P["home"].build_launcher()
+        update_lyrics(compact.media)
         ctx.weather.refresh()
         island.activity({"glyph": G.CHECK, "title": "配置已重新加载"}, 1.8)
 
